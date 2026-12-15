@@ -1,9 +1,17 @@
 // ============================================================
-//  DesktopIconFade  v3.2
+//  DesktopIconFade  v3.3
 //
 //  Trigger : mouse ON the desktop  -> icons fade in (after "showDelay")
 //            mouse ON any window   -> icons fade out (after "hideDelay")
+//            mouse ON the taskbar  -> NEUTRAL: neither shows nor hides
 //  Modes   : fade (default) / instant  - switchable in Settings
+//
+//  Changelog 3.3
+//   - taskbar is now a neutral zone: dwelling on the taskbar no longer
+//     makes hidden icons appear, and moving onto the taskbar does not
+//     hide visible icons either (state stays as it was)
+//   - the taskbar is matched by window rectangle, covering the Win11
+//     search box, weather widget and tray islands
 //
 //  Changelog 3.2
 //   - added "show delay": how long the cursor must stay on the desktop
@@ -57,8 +65,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("DesktopIconFade")]
 [assembly: System.Reflection.AssemblyProduct("DesktopIconFade")]
 [assembly: System.Reflection.AssemblyDescription("Fade desktop icons out when the cursor leaves the desktop")]
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.1.0")]
 
 namespace DesktopIconFade
 {
@@ -197,12 +205,10 @@ namespace DesktopIconFade
             return sb.ToString() == name;
         }
 
-        // Whole taskbar area counts as desktop (main + secondary monitors).
-        // On Windows 11 some taskbar pieces (search box, weather widget, tray
-        // islands) are separate top-level windows not rooted at Shell_TrayWnd,
-        // so checking the root class alone made the icons appear over part of
-        // the bar and vanish over another part. The taskbar rectangle covers
-        // all of them consistently.
+        // Taskbar area (main + secondary monitors). On Windows 11 some
+        // taskbar pieces (search box, weather widget, tray islands) are
+        // separate top-level windows not rooted at Shell_TrayWnd, so the
+        // taskbar rectangle is used instead of the class name.
         static bool InTaskbarBand(Native.POINT p)
         {
             IntPtr tb = Native.FindWindow("Shell_TrayWnd", null);
@@ -240,17 +246,20 @@ namespace DesktopIconFade
             // our own cover windows never count as "a window"
             if (ignore.Contains(h) || ignore.Contains(root)) return true;
 
-            if (InTaskbarBand(p)) return true;
-
-            // Decide by the TOP-LEVEL window under the cursor only.
-            // SHELLDLL_DefView / SysListView32 also exist INSIDE Explorer
-            // folder windows; matching class names anywhere in the parent
-            // chain made the cursor look like it was on the desktop while
-            // hovering an Explorer window, so the icons flashed in and out.
             return ClassIs(root, "Progman")
-                || ClassIs(root, "WorkerW")
-                || ClassIs(root, "Shell_TrayWnd")
-                || ClassIs(root, "Shell_SecondaryTrayWnd");
+                || ClassIs(root, "WorkerW");
+        }
+
+        // The cursor is on the taskbar area (main or secondary monitor).
+        // Measured by the taskbar window rectangle so the Win11 search box,
+        // weather widget and tray islands (separate top-level windows) are
+        // included. The taskbar is a NEUTRAL zone for the icon state: it
+        // must neither make hidden icons appear nor hide visible ones.
+        public static bool CursorOnTaskbar()
+        {
+            Native.POINT p;
+            if (!Native.GetCursorPos(out p)) return false;
+            return InTaskbarBand(p);
         }
 
         public static void ShowNative(IntPtr h)
@@ -1550,18 +1559,33 @@ namespace DesktopIconFade
             }
 
             bool wantShow;
+            bool neutral = false;
             DateTime now = DateTime.Now;
             bool forcedShow = now < forceShowUntil;
             bool forcedHide = now < forceHideUntil;
             if (forcedShow) wantShow = true;
             else if (forcedHide) wantShow = false;
             else if (!enabled) wantShow = true;
-            else wantShow = Desktop.CursorOnDesktop();
+            else if (Desktop.CursorOnDesktop()) wantShow = true;
+            else if (Desktop.CursorOnTaskbar())
+            {
+                // neutral zone: keep whatever state the icons are in
+                neutral = true;
+                wantShow = iconsShown;
+            }
+            else wantShow = false;
 
             // The cursor must DWELL on the desktop for showDelay before icons
             // appear, and stay off the desktop for hideDelay before they go.
             // Menu "show / hide now" and disabling auto-hide bypass the wait.
-            if (wantShow)
+            if (neutral)
+            {
+                pendingHide = false;
+                pendingShow = false;
+                showAt = now;
+                hideAt = now;
+            }
+            else if (wantShow)
             {
                 pendingHide = false;
                 if (!pendingShow)

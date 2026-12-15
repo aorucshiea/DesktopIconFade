@@ -22,7 +22,7 @@ Move the mouse back onto the desktop or the taskbar — they fade back in.
 - **Hide delay** (default 1 s): how long the cursor must stay off the desktop before the fade starts
 - **Show delay** (default 0.7 s): how long the cursor must dwell on the desktop before icons appear
 - **Fade duration** (default 1 s, 0.1–10 s)
-- **Taskbar counts as desktop** — main and secondary taskbars, tray, clock, show-desktop button
+- **Taskbar is neutral** — moving the cursor onto the taskbar (search box, app icons, tray, clock; main and secondary bars) neither reveals nor hides icons; the state stays as it was
 - **Wallpaper-aware** — if the wallpaper changes (e.g. Bing daily image) the cover is rebuilt automatically
 - **Per-monitor DPI aware** — pixel-accurate cover on every display
 - **Self-healing** — any failure restores the desktop and falls back to instant mode; never shows a crash dialog
