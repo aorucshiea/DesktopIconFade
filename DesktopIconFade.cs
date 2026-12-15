@@ -1,10 +1,25 @@
 // ============================================================
-//  DesktopIconFade  v3
+//  DesktopIconFade  v3.2
 //
-//  Trigger : mouse ON the desktop  -> icons fade in
-//            mouse ON any window   -> icons fade out
-//  No delay: the fade starts the instant the cursor leaves the desktop
+//  Trigger : mouse ON the desktop  -> icons fade in (after "showDelay")
+//            mouse ON any window   -> icons fade out (after "hideDelay")
 //  Modes   : fade (default) / instant  - switchable in Settings
+//
+//  Changelog 3.2
+//   - added "show delay": how long the cursor must stay on the desktop
+//     before icons start to appear (default 0.7 s)
+//   - fixed: icons kept flashing in and out while the cursor was inside an
+//     Explorer folder window. The desktop test matched class names
+//     (SHELLDLL_DefView / SysListView32) anywhere in the parent chain, and
+//     Explorer windows contain those same classes. Only the top-level
+//     window under the cursor decides now.
+//
+//  Changelog 3.1
+//   - fixed: cover could stay visible forever after Explorer restarted
+//   - rebuilds the cover when the wallpaper changes (e.g. Bing daily image)
+//   - retries the cover when the background becomes a plain picture later
+//   - DPI aware process so overlay bounds match physical pixels
+//   - --reset now stops a running instance first, then restores icons
 //
 //  v1/v2 tried to make the desktop icon view itself layered. That is a dead
 //  end on this machine: a layered child window does not composite what its
@@ -31,12 +46,19 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
+
+[assembly: System.Reflection.AssemblyTitle("DesktopIconFade")]
+[assembly: System.Reflection.AssemblyProduct("DesktopIconFade")]
+[assembly: System.Reflection.AssemblyDescription("Fade desktop icons out when the cursor leaves the desktop")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
 
 namespace DesktopIconFade
 {
@@ -60,6 +82,15 @@ namespace DesktopIconFade
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT { public int X; public int Y; }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
 
@@ -77,6 +108,9 @@ namespace DesktopIconFade
         public static extern IntPtr GetParent(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll")]
@@ -91,6 +125,18 @@ namespace DesktopIconFade
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
                                                int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("user32.dll")]
+        public static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
     }
 
     static class Desktop
@@ -141,21 +187,44 @@ namespace DesktopIconFade
             ignore.Clear();
         }
 
-        static bool IsDesktopOrTaskbarClass(IntPtr h)
-        {
-            StringBuilder sb = new StringBuilder(64);
-            Native.GetClassName(h, sb, 64);
-            string cls = sb.ToString();
+        const uint GA_ROOT = 2;
 
-            return cls == "Progman"
-                || cls == "WorkerW"
-                || cls == "SHELLDLL_DefView"
-                || cls == "SysListView32"
-                || cls == "Shell_TrayWnd"          // taskbar
-                || cls == "TrayNotifyWnd"          // notification area
-                || cls == "TrayClockWClass"        // clock
-                || cls == "MSTaskListWClass"       // task buttons
-                || cls == "TrayShowDesktopButton"; // show desktop button
+        static bool ClassIs(IntPtr h, string name)
+        {
+            if (h == IntPtr.Zero) return false;
+            StringBuilder sb = new StringBuilder(64);
+            if (Native.GetClassName(h, sb, 64) == 0) return false;
+            return sb.ToString() == name;
+        }
+
+        // Whole taskbar area counts as desktop (main + secondary monitors).
+        // On Windows 11 some taskbar pieces (search box, weather widget, tray
+        // islands) are separate top-level windows not rooted at Shell_TrayWnd,
+        // so checking the root class alone made the icons appear over part of
+        // the bar and vanish over another part. The taskbar rectangle covers
+        // all of them consistently.
+        static bool InTaskbarBand(Native.POINT p)
+        {
+            IntPtr tb = Native.FindWindow("Shell_TrayWnd", null);
+            if (tb != IntPtr.Zero && InBarRect(tb, p)) return true;
+
+            IntPtr prev = IntPtr.Zero;
+            while (true)
+            {
+                prev = Native.FindWindowEx(IntPtr.Zero, prev, "Shell_SecondaryTrayWnd", null);
+                if (prev == IntPtr.Zero) break;
+                if (InBarRect(prev, p)) return true;
+            }
+            return false;
+        }
+
+        static bool InBarRect(IntPtr h, Native.POINT p)
+        {
+            if (!Native.IsWindowVisible(h)) return false;
+            Native.RECT r;
+            if (!Native.GetWindowRect(h, out r)) return false;
+            if ((r.Bottom - r.Top) < 4 || (r.Right - r.Left) < 4) return false;   // hidden / collapsed
+            return p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom;
         }
 
         public static bool CursorOnDesktop()
@@ -165,16 +234,23 @@ namespace DesktopIconFade
             IntPtr h = Native.WindowFromPoint(p);
             if (h == IntPtr.Zero) return true;
 
-            // Walk up the parent chain: the taskbar's children (start button,
-            // clock, tray icons) must count as "not a window" too.
-            IntPtr cur = h;
-            for (int i = 0; i < 8 && cur != IntPtr.Zero; i++)
-            {
-                if (ignore.Contains(cur)) return true;
-                if (IsDesktopOrTaskbarClass(cur)) return true;
-                cur = Native.GetParent(cur);
-            }
-            return false;
+            IntPtr root = Native.GetAncestor(h, GA_ROOT);
+            if (root == IntPtr.Zero) root = h;
+
+            // our own cover windows never count as "a window"
+            if (ignore.Contains(h) || ignore.Contains(root)) return true;
+
+            if (InTaskbarBand(p)) return true;
+
+            // Decide by the TOP-LEVEL window under the cursor only.
+            // SHELLDLL_DefView / SysListView32 also exist INSIDE Explorer
+            // folder windows; matching class names anywhere in the parent
+            // chain made the cursor look like it was on the desktop while
+            // hovering an Explorer window, so the icons flashed in and out.
+            return ClassIs(root, "Progman")
+                || ClassIs(root, "WorkerW")
+                || ClassIs(root, "Shell_TrayWnd")
+                || ClassIs(root, "Shell_SecondaryTrayWnd");
         }
 
         public static void ShowNative(IntPtr h)
@@ -190,6 +266,60 @@ namespace DesktopIconFade
 
     static class Wallpaper
     {
+        // Cheap signature of what the desktop currently paints. Checked on a
+        // timer so the cover is rebuilt when the wallpaper changes (Bing
+        // daily image, picking another picture, solid colour change ...).
+        public static string Signature()
+        {
+            try
+            {
+                int bgType = 0;
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers", false))
+                {
+                    if (k != null)
+                    {
+                        object v = k.GetValue("BackgroundType");
+                        if (v != null) bgType = Convert.ToInt32(v);
+                    }
+                }
+
+                if (bgType == 1)   // solid colour
+                {
+                    string col = "";
+                    using (RegistryKey c = Registry.CurrentUser.OpenSubKey(@"Control Panel\Colors", false))
+                    {
+                        if (c != null) col = (c.GetValue("Background") as string) ?? "";
+                    }
+                    return "1|" + col;
+                }
+                if (bgType != 0) return "x|" + bgType.ToString();
+
+                string path = "", style = "", tile = "";
+                using (RegistryKey d = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop", false))
+                {
+                    if (d != null)
+                    {
+                        path = (d.GetValue("Wallpaper") as string) ?? "";
+                        object sv = d.GetValue("WallpaperStyle");
+                        if (sv != null) style = sv.ToString();
+                        tile = (d.GetValue("TileWallpaper") as string) ?? "";
+                    }
+                }
+
+                string stamp = "";
+                try
+                {
+                    FileInfo fi = new FileInfo(path);
+                    if (fi.Exists) stamp = fi.Length.ToString() + "@" + fi.LastWriteTimeUtc.Ticks.ToString();
+                }
+                catch { }
+
+                return "0|" + path + "|" + style + "|" + tile + "|" + stamp;
+            }
+            catch { return "?"; }
+        }
+
         // Reads exactly what the desktop itself uses, so the cover matches.
         public static bool TryLoad(out Image img, out Color back, out int style, out bool tile)
         {
@@ -281,6 +411,7 @@ namespace DesktopIconFade
             this.tile = tile;
 
             FormBorderStyle = FormBorderStyle.None;
+            AutoScaleMode = AutoScaleMode.None;   // bounds are physical pixels
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             Bounds = bounds;
@@ -346,136 +477,735 @@ namespace DesktopIconFade
         }
     }
 
+    // ==================== UI kit ====================
+
+    static class UiTheme
+    {
+        public static bool Dark;
+        public static Color Bg, Card, Text, SubText, Track, Accent, AccentText, Border, Hover, SegBg;
+
+        static UiTheme()
+        {
+            Dark = false;
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", false))
+                {
+                    if (k != null)
+                    {
+                        object v = k.GetValue("AppsUseLightTheme");
+                        if (v != null) Dark = (Convert.ToInt32(v) == 0);
+                    }
+                }
+            }
+            catch { }
+
+            if (Dark)
+            {
+                Bg = Color.FromArgb(28, 30, 34);
+                Card = Color.FromArgb(40, 43, 49);
+                Text = Color.FromArgb(238, 240, 244);
+                SubText = Color.FromArgb(154, 160, 170);
+                Track = Color.FromArgb(74, 79, 88);
+                Accent = Color.FromArgb(76, 141, 255);
+                AccentText = Color.White;
+                Border = Color.FromArgb(58, 62, 70);
+                Hover = Color.FromArgb(56, 60, 68);
+                SegBg = Color.FromArgb(30, 32, 36);
+            }
+            else
+            {
+                Bg = Color.FromArgb(243, 244, 246);
+                Card = Color.White;
+                Text = Color.FromArgb(26, 28, 32);
+                SubText = Color.FromArgb(110, 116, 126);
+                Track = Color.FromArgb(214, 218, 224);
+                Accent = Color.FromArgb(59, 130, 246);
+                AccentText = Color.White;
+                Border = Color.FromArgb(226, 229, 234);
+                Hover = Color.FromArgb(237, 240, 244);
+                SegBg = Color.FromArgb(235, 238, 242);
+            }
+        }
+    }
+
+    static class UiDraw
+    {
+        public static GraphicsPath RoundRect(RectangleF r, float radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = radius * 2f;
+            if (d <= 0f || d > Math.Min(r.Width, r.Height))
+            {
+                p.AddRectangle(r);
+                return p;
+            }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    abstract class FlatControl : Control
+    {
+        protected bool hover = false;
+
+        public FlatControl()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint
+                   | ControlStyles.UserPaint
+                   | ControlStyles.OptimizedDoubleBuffer
+                   | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+            BackColor = UiTheme.Card;
+            ForeColor = UiTheme.Text;
+            TabStop = false;
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hover = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hover = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+    }
+
+    class ToggleSwitch : FlatControl
+    {
+        public bool Checked;
+        public event EventHandler Changed;
+
+        public ToggleSwitch(bool on)
+        {
+            Checked = on;
+            Size = new Size(46, 26);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+
+            RectangleF track = new RectangleF(1f, 1f, Width - 2f, Height - 2f);
+            using (GraphicsPath p = UiDraw.RoundRect(track, track.Height / 2f))
+            using (SolidBrush b = new SolidBrush(Checked ? UiTheme.Accent : UiTheme.Track))
+            {
+                g.FillPath(b, p);
+            }
+
+            float d = Height - 8f;
+            float x = Checked ? (Width - d - 4f) : 4f;
+            using (SolidBrush kb = new SolidBrush(Color.White))
+            {
+                g.FillEllipse(kb, x, 4f, d, d);
+            }
+        }
+
+        protected override void OnClick(EventArgs e)
+        {
+            Checked = !Checked;
+            Invalidate();
+            if (Changed != null) Changed(this, EventArgs.Empty);
+            base.OnClick(e);
+        }
+    }
+
+    class SegmentedControl : FlatControl
+    {
+        string[] items;
+        public int SelectedIndex;
+        public event EventHandler Changed;
+
+        public SegmentedControl(string[] items, int selected)
+        {
+            this.items = items;
+            SelectedIndex = selected;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+
+            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
+            using (GraphicsPath p = UiDraw.RoundRect(r, 8f))
+            using (SolidBrush b = new SolidBrush(UiTheme.SegBg))
+            {
+                g.FillPath(b, p);
+            }
+
+            float w = (Width - 4f) / items.Length;
+            using (StringFormat sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+
+                for (int i = 0; i < items.Length; i++)
+                {
+                    RectangleF seg = new RectangleF(2f + i * w, 2f, w, Height - 4f);
+                    bool sel = (i == SelectedIndex);
+                    if (sel)
+                    {
+                        using (GraphicsPath sp = UiDraw.RoundRect(seg, 6f))
+                        using (SolidBrush sb = new SolidBrush(UiTheme.Accent))
+                        {
+                            g.FillPath(sb, sp);
+                        }
+                    }
+                    using (SolidBrush tb = new SolidBrush(sel ? UiTheme.AccentText : UiTheme.SubText))
+                    {
+                        g.DrawString(items[i], Font, tb, seg, sf);
+                    }
+                }
+            }
+        }
+
+        protected override void OnClick(EventArgs e)
+        {
+            Point pt = PointToClient(Cursor.Position);
+            float w = (Width - 4f) / items.Length;
+            int idx = (int)((pt.X - 2) / w);
+            if (idx < 0) idx = 0;
+            if (idx >= items.Length) idx = items.Length - 1;
+            if (idx != SelectedIndex)
+            {
+                SelectedIndex = idx;
+                Invalidate();
+                if (Changed != null) Changed(this, EventArgs.Empty);
+            }
+            base.OnClick(e);
+        }
+    }
+
+    class Fader : FlatControl
+    {
+        public double Min = 0.0;
+        public double Max = 10.0;
+        public double Step = 0.1;
+        public double Value = 1.0;
+        public event EventHandler Changed;
+
+        bool dragging = false;
+
+        public Fader(double min, double max, double step, double value)
+        {
+            Min = min;
+            Max = max;
+            Step = step;
+            Value = value;
+            Height = 26;
+        }
+
+        float Ratio()
+        {
+            if (Max <= Min) return 0f;
+            double t = (Value - Min) / (Max - Min);
+            if (t < 0.0) t = 0.0;
+            if (t > 1.0) t = 1.0;
+            return (float)t;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+
+            int pad = 9;
+            int cy = Height / 2;
+            bool on = Enabled;
+
+            RectangleF track = new RectangleF(pad, cy - 2.5f, Width - pad * 2, 5f);
+            using (GraphicsPath tp = UiDraw.RoundRect(track, 2.5f))
+            using (SolidBrush tb = new SolidBrush(UiTheme.Track))
+            {
+                g.FillPath(tb, tp);
+            }
+
+            float x = pad + (Width - pad * 2) * Ratio();
+            float fw = x - pad;
+            if (on && fw > 0.5f)
+            {
+                RectangleF fill = new RectangleF(pad, cy - 2.5f, fw, 5f);
+                using (GraphicsPath fp = UiDraw.RoundRect(fill, 2.5f))
+                using (SolidBrush fb = new SolidBrush(UiTheme.Accent))
+                {
+                    g.FillPath(fb, fp);
+                }
+            }
+
+            using (SolidBrush hb = new SolidBrush(Color.White))
+            {
+                g.FillEllipse(hb, x - 7f, cy - 7f, 14f, 14f);
+            }
+            using (Pen hp = new Pen(on ? UiTheme.Accent : UiTheme.SubText, 2f))
+            {
+                g.DrawEllipse(hp, x - 6f, cy - 6f, 12f, 12f);
+            }
+        }
+
+        void SetFromX(int px)
+        {
+            int pad = 9;
+            float span = Width - pad * 2;
+            if (span <= 0f) return;
+
+            double t = (px - pad) / span;
+            if (t < 0.0) t = 0.0;
+            if (t > 1.0) t = 1.0;
+
+            double v = Min + t * (Max - Min);
+            if (Step > 0.0) v = Math.Round(v / Step) * Step;
+            v = Math.Round(v, 1);
+            if (v < Min) v = Min;
+            if (v > Max) v = Max;
+            if (Math.Abs(v - Value) < 0.0001) return;
+
+            Value = v;
+            Invalidate();
+            if (Changed != null) Changed(this, EventArgs.Empty);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            dragging = true;
+            SetFromX(e.X);
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (dragging) SetFromX(e.X);
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            dragging = false;
+            base.OnMouseUp(e);
+        }
+    }
+
+    class FlatButton : FlatControl
+    {
+        public bool Primary;
+
+        public FlatButton(string text, bool primary)
+        {
+            Text = text;
+            Primary = primary;
+            Size = new Size(100, 36);
+            Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+
+            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
+            using (GraphicsPath p = UiDraw.RoundRect(r, 8f))
+            {
+                if (Primary)
+                {
+                    using (SolidBrush b = new SolidBrush(hover ? Color.FromArgb(
+                        Math.Min(255, UiTheme.Accent.R + 18),
+                        Math.Min(255, UiTheme.Accent.G + 18),
+                        Math.Min(255, UiTheme.Accent.B + 18)) : UiTheme.Accent))
+                    {
+                        g.FillPath(b, p);
+                    }
+                }
+                else
+                {
+                    using (SolidBrush b = new SolidBrush(hover ? UiTheme.Hover : UiTheme.Card))
+                    {
+                        g.FillPath(b, p);
+                    }
+                    using (Pen pen = new Pen(UiTheme.Border))
+                    {
+                        g.DrawPath(pen, p);
+                    }
+                }
+            }
+
+            using (StringFormat sf = new StringFormat())
+            using (SolidBrush tb = new SolidBrush(Primary ? UiTheme.AccentText : UiTheme.Text))
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                g.DrawString(Text, Font, tb, new RectangleF(0f, 0f, Width, Height), sf);
+            }
+        }
+
+        protected override void OnClick(EventArgs e)
+        {
+            base.OnClick(e);
+        }
+    }
+
+    // ==================== settings window ====================
+
     class SettingsForm : Form
     {
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
+
         public bool Enabled;
         public bool Fade;
         public double Seconds;
         public double Delay;
+        public double ShowDelay;
         public bool Startup;
 
-        CheckBox cbEnable;
-        ComboBox cbMode;
-        NumericUpDown nudSeconds;
-        NumericUpDown nudDelay;
-        CheckBox cbStartup;
+        ToggleSwitch togEnable;
+        ToggleSwitch togStartup;
+        SegmentedControl segMode;
+        Fader faderSec;
+        Fader faderDelay;
+        Fader faderShow;
+        Label lblSecVal;
+        Label lblDelayVal;
+        Label lblShowVal;
 
-        public SettingsForm(bool enabled, bool fade, double seconds, double delay, bool startup)
+        float scale = 1f;
+        Rectangle closeRect;
+        bool closeHover = false;
+
+        int Px(float v) { return (int)Math.Round(v * scale); }
+
+        Label MakeLabel(string text, float pt, bool bold, Color color, Color back, int x, int y, int w, int h, ContentAlignment align)
         {
-            Enabled = enabled; Fade = fade; Seconds = seconds; Delay = delay; Startup = startup;
+            Label l = new Label();
+            l.Text = text;
+            l.Font = new Font("Microsoft YaHei UI", pt, bold ? FontStyle.Bold : FontStyle.Regular);
+            l.ForeColor = color;
+            l.BackColor = back;
+            l.AutoSize = false;
+            l.Location = new Point(Px(x), Px(y));
+            l.Size = new Size(Px(w), Px(h));
+            l.TextAlign = align;
+            return l;
+        }
+
+        public SettingsForm(bool enabled, bool fade, double seconds, double delay, double showDelay, bool startup)
+        {
+            Enabled = enabled;
+            Fade = fade;
+            Seconds = seconds;
+            Delay = delay;
+            ShowDelay = showDelay;
+            Startup = startup;
+
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+            {
+                scale = g.DpiX / 96f;
+            }
+            if (scale < 1f) scale = 1f;
 
             Text = "\u684C\u9762\u56FE\u6807\u6E10\u9690";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
-            MinimizeBox = false;
+            FormBorderStyle = FormBorderStyle.None;
+            AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(360, 244);
+            TopMost = true;
+            ShowInTaskbar = false;
+            KeyPreview = true;
+            BackColor = UiTheme.Bg;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            ClientSize = new Size(Px(424), Px(490));
 
-            Label hint = new Label();
-            hint.Text = "\u9F20\u6807\u5728\u684C\u9762\u65F6\u663E\u793A\u56FE\u6807\uFF0C\u79FB\u5230\u7A97\u53E3\u4E0A\u65F6\u9690\u85CF";
-            hint.Location = new Point(14, 12);
-            hint.Size = new Size(330, 32);
-            hint.ForeColor = Color.FromArgb(90, 90, 90);
-            Controls.Add(hint);
+            SetStyle(ControlStyles.AllPaintingInWmPaint
+                   | ControlStyles.UserPaint
+                   | ControlStyles.OptimizedDoubleBuffer
+                   | ControlStyles.ResizeRedraw, true);
 
-            cbEnable = new CheckBox();
-            cbEnable.Text = "\u542F\u7528\u81EA\u52A8\u9690\u85CF";
-            cbEnable.Location = new Point(14, 52);
-            cbEnable.Size = new Size(200, 22);
-            cbEnable.Checked = enabled;
-            Controls.Add(cbEnable);
+            closeRect = new Rectangle(Px(378), Px(10), Px(32), Px(32));
 
-            Label lMode = new Label();
-            lMode.Text = "\u9690\u85CF\u65B9\u5F0F";
-            lMode.Location = new Point(14, 88);
-            lMode.Size = new Size(90, 20);
-            Controls.Add(lMode);
+            // ---- header ----
+            Label lblTitle = MakeLabel("\u684C\u9762\u56FE\u6807\u6E10\u9690", 13.5f, true, UiTheme.Text, UiTheme.Bg,
+                                       62, 12, 280, 28, ContentAlignment.MiddleLeft);
+            Label lblSub = MakeLabel("DesktopIconFade", 8.5f, false, UiTheme.SubText, UiTheme.Bg,
+                                     63, 38, 240, 18, ContentAlignment.MiddleLeft);
+            MouseEventHandler onDrag = delegate(object s, MouseEventArgs me)
+            {
+                if (me.Button == MouseButtons.Left) BeginDrag();
+            };
+            lblTitle.MouseDown += onDrag;
+            lblSub.MouseDown += onDrag;
+            Controls.Add(lblTitle);
+            Controls.Add(lblSub);
 
-            cbMode = new ComboBox();
-            cbMode.DropDownStyle = ComboBoxStyle.DropDownList;
-            cbMode.Location = new Point(112, 85);
-            cbMode.Size = new Size(160, 22);
-            cbMode.Items.Add("\u6DE1\u5165\u6DE1\u51FA");
-            cbMode.Items.Add("\u77AC\u95F4\u9690\u85CF");
-            cbMode.SelectedIndex = fade ? 0 : 1;
-            Controls.Add(cbMode);
+            // ---- card rows ----
+            // A: enable
+            Controls.Add(MakeLabel("\u542F\u7528\u81EA\u52A8\u9690\u85CF", 9.5f, false, UiTheme.Text, UiTheme.Card,
+                                   36, 86, 240, 26, ContentAlignment.MiddleLeft));
+            togEnable = new ToggleSwitch(enabled);
+            togEnable.Location = new Point(Px(342), Px(86));
+            togEnable.Size = new Size(Px(46), Px(26));
+            Controls.Add(togEnable);
 
-            Label lTime = new Label();
-            lTime.Text = "\u6DE1\u5165\u6DE1\u51FA\u65F6\u95F4";
-            lTime.Location = new Point(14, 120);
-            lTime.Size = new Size(90, 20);
-            Controls.Add(lTime);
+            // B: mode
+            Controls.Add(MakeLabel("\u9690\u85CF\u65B9\u5F0F", 9.5f, false, UiTheme.Text, UiTheme.Card,
+                                   36, 128, 120, 28, ContentAlignment.MiddleLeft));
+            segMode = new SegmentedControl(new string[] {
+                "\u6DE1\u5165\u6DE1\u51FA", "\u77AC\u95F4\u9690\u85CF" }, fade ? 0 : 1);
+            segMode.Location = new Point(Px(208), Px(126));
+            segMode.Size = new Size(Px(180), Px(32));
+            segMode.Font = new Font("Microsoft YaHei UI", 9f);
+            Controls.Add(segMode);
 
-            nudSeconds = new NumericUpDown();
-            nudSeconds.DecimalPlaces = 1;
-            nudSeconds.Increment = 0.1m;
-            nudSeconds.Minimum = 0.1m;
-            nudSeconds.Maximum = 10.0m;
-            nudSeconds.Value = (decimal)seconds;
-            nudSeconds.Location = new Point(112, 117);
-            nudSeconds.Size = new Size(80, 22);
-            Controls.Add(nudSeconds);
+            // C: fade duration
+            Controls.Add(MakeLabel("\u6DE1\u5165\u6DE1\u51FA\u65F6\u95F4", 9.5f, false, UiTheme.Text, UiTheme.Card,
+                                   36, 172, 180, 26, ContentAlignment.MiddleLeft));
+            lblSecVal = MakeLabel(seconds.ToString("0.0") + " \u79D2", 9.5f, false, UiTheme.SubText, UiTheme.Card,
+                                  298, 172, 90, 26, ContentAlignment.MiddleRight);
+            Controls.Add(lblSecVal);
+            faderSec = new Fader(0.1, 10.0, 0.1, seconds);
+            faderSec.Location = new Point(Px(30), Px(198));
+            faderSec.Size = new Size(Px(364), Px(26));
+            faderSec.Enabled = fade;
+            Controls.Add(faderSec);
 
-            Label lUnit = new Label();
-            lUnit.Text = "\u79D2";
-            lUnit.Location = new Point(198, 120);
-            lUnit.Size = new Size(30, 20);
-            Controls.Add(lUnit);
+            // D: delay
+            Controls.Add(MakeLabel("\u79BB\u5F00\u540E\u5EF6\u8FDF", 9.5f, false, UiTheme.Text, UiTheme.Card,
+                                   36, 230, 180, 26, ContentAlignment.MiddleLeft));
+            lblDelayVal = MakeLabel(delay.ToString("0.0") + " \u79D2", 9.5f, false, UiTheme.SubText, UiTheme.Card,
+                                    298, 230, 90, 26, ContentAlignment.MiddleRight);
+            Controls.Add(lblDelayVal);
+            faderDelay = new Fader(0.0, 10.0, 0.1, delay);
+            faderDelay.Location = new Point(Px(30), Px(256));
+            faderDelay.Size = new Size(Px(364), Px(26));
+            Controls.Add(faderDelay);
 
-            Label lDelay = new Label();
-            lDelay.Text = "\u79BB\u5F00\u540E\u5EF6\u8FDF";
-            lDelay.Location = new Point(14, 152);
-            lDelay.Size = new Size(90, 20);
-            Controls.Add(lDelay);
+            // E: show delay
+            Controls.Add(MakeLabel("\u505C\u7559\u684C\u9762\u540E\u663E\u793A", 9.5f, false, UiTheme.Text, UiTheme.Card,
+                                   36, 288, 180, 26, ContentAlignment.MiddleLeft));
+            lblShowVal = MakeLabel(showDelay.ToString("0.0") + " \u79D2", 9.5f, false, UiTheme.SubText, UiTheme.Card,
+                                   298, 288, 90, 26, ContentAlignment.MiddleRight);
+            Controls.Add(lblShowVal);
+            faderShow = new Fader(0.0, 10.0, 0.1, showDelay);
+            faderShow.Location = new Point(Px(30), Px(314));
+            faderShow.Size = new Size(Px(364), Px(26));
+            Controls.Add(faderShow);
 
-            nudDelay = new NumericUpDown();
-            nudDelay.DecimalPlaces = 1;
-            nudDelay.Increment = 0.1m;
-            nudDelay.Minimum = 0.0m;
-            nudDelay.Maximum = 10.0m;
-            nudDelay.Value = (decimal)delay;
-            nudDelay.Location = new Point(112, 149);
-            nudDelay.Size = new Size(80, 22);
-            Controls.Add(nudDelay);
+            // F: startup
+            Controls.Add(MakeLabel("\u5F00\u673A\u81EA\u52A8\u542F\u52A8", 9.5f, false, UiTheme.Text, UiTheme.Card,
+                                   36, 362, 240, 26, ContentAlignment.MiddleLeft));
+            togStartup = new ToggleSwitch(startup);
+            togStartup.Location = new Point(Px(342), Px(362));
+            togStartup.Size = new Size(Px(46), Px(26));
+            Controls.Add(togStartup);
 
-            Label lUnit2 = new Label();
-            lUnit2.Text = "\u79D2";
-            lUnit2.Location = new Point(198, 152);
-            lUnit2.Size = new Size(30, 20);
-            Controls.Add(lUnit2);
+            // ---- footer ----
+            Controls.Add(MakeLabel("\u9F20\u6807\u5728\u684C\u9762\u65F6\u663E\u793A\u56FE\u6807\uFF0C\u79FB\u5230\u7A97\u53E3\u4E0A\u65F6\u9690\u85CF",
+                                   8.5f, false, UiTheme.SubText, UiTheme.Bg,
+                                   20, 440, 250, 22, ContentAlignment.MiddleLeft));
 
-            cbStartup = new CheckBox();
-            cbStartup.Text = "\u5F00\u673A\u81EA\u52A8\u542F\u52A8";
-            cbStartup.Location = new Point(14, 184);
-            cbStartup.Size = new Size(200, 22);
-            cbStartup.Checked = startup;
-            Controls.Add(cbStartup);
+            FlatButton btnCancel = new FlatButton("\u53D6\u6D88", false);
+            btnCancel.Location = new Point(Px(202), Px(436));
+            btnCancel.Size = new Size(Px(96), Px(36));
+            btnCancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            Controls.Add(btnCancel);
 
-            Button ok = new Button();
-            ok.Text = "\u786E\u5B9A";
-            ok.DialogResult = DialogResult.OK;
-            ok.Location = new Point(178, 210);
-            ok.Size = new Size(80, 26);
-            Controls.Add(ok);
+            FlatButton btnOk = new FlatButton("\u786E\u5B9A", true);
+            btnOk.Location = new Point(Px(308), Px(436));
+            btnOk.Size = new Size(Px(100), Px(36));
+            btnOk.Click += delegate { Apply(); DialogResult = DialogResult.OK; Close(); };
+            Controls.Add(btnOk);
 
-            Button cancel = new Button();
-            cancel.Text = "\u53D6\u6D88";
-            cancel.DialogResult = DialogResult.Cancel;
-            cancel.Location = new Point(266, 210);
-            cancel.Size = new Size(80, 26);
-            Controls.Add(cancel);
-
-            AcceptButton = ok;
-            CancelButton = cancel;
+            segMode.Changed += delegate
+            {
+                faderSec.Enabled = (segMode.SelectedIndex == 0);
+                faderSec.Invalidate();
+            };
+            faderSec.Changed += delegate
+            {
+                lblSecVal.Text = faderSec.Value.ToString("0.0") + " \u79D2";
+            };
+            faderDelay.Changed += delegate
+            {
+                lblDelayVal.Text = faderDelay.Value.ToString("0.0") + " \u79D2";
+            };
+            faderShow.Changed += delegate
+            {
+                lblShowVal.Text = faderShow.Value.ToString("0.0") + " \u79D2";
+            };
         }
 
         public void Apply()
         {
-            Enabled = cbEnable.Checked;
-            Fade = (cbMode.SelectedIndex == 0);
-            Seconds = (double)nudSeconds.Value;
-            Delay = (double)nudDelay.Value;
-            Startup = cbStartup.Checked;
+            Enabled = togEnable.Checked;
+            Fade = (segMode.SelectedIndex == 0);
+            Seconds = faderSec.Value;
+            Delay = faderDelay.Value;
+            ShowDelay = faderShow.Value;
+            Startup = togStartup.Checked;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x00020000;   // CS_DROPSHADOW
+                return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                int pref = 2;   // DWMWCP_ROUND
+                DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
+                int dark = UiTheme.Dark ? 1 : 0;
+                DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+            }
+            catch { }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(UiTheme.Bg);
+
+            // header app icon
+            RectangleF ir = new RectangleF(Px(20), Px(14), Px(34), Px(34));
+            using (GraphicsPath ip = UiDraw.RoundRect(ir, Px(9)))
+            using (LinearGradientBrush lb = new LinearGradientBrush(ir,
+                Color.FromArgb(96, 165, 250), Color.FromArgb(37, 99, 235), 45f))
+            {
+                g.FillPath(lb, ip);
+            }
+            using (Pen w = new Pen(Color.White, 1.6f * scale))
+            {
+                float cx = ir.X + ir.Width / 2f;
+                g.DrawRectangle(w, ir.X + 8f * scale, ir.Y + 10f * scale, 18f * scale, 11f * scale);
+                g.DrawLine(w, cx, ir.Y + 21f * scale, cx, ir.Y + 24f * scale);
+                g.DrawLine(w, ir.X + 12f * scale, ir.Y + 25f * scale, ir.X + 22f * scale, ir.Y + 25f * scale);
+            }
+
+            // card
+            RectangleF card = new RectangleF(Px(16), Px(72), Px(392), Px(340));
+            using (GraphicsPath cp = UiDraw.RoundRect(card, Px(14)))
+            {
+                using (SolidBrush b = new SolidBrush(UiTheme.Card)) g.FillPath(b, cp);
+                using (Pen pen = new Pen(UiTheme.Border)) g.DrawPath(pen, cp);
+            }
+
+            // close button
+            if (closeHover)
+            {
+                RectangleF cr = new RectangleF(closeRect.X, closeRect.Y, closeRect.Width, closeRect.Height);
+                using (GraphicsPath hp = UiDraw.RoundRect(cr, Px(8)))
+                using (SolidBrush hb = new SolidBrush(UiTheme.Hover))
+                {
+                    g.FillPath(hb, hp);
+                }
+            }
+            float mx = closeRect.X + closeRect.Width / 2f;
+            float my = closeRect.Y + closeRect.Height / 2f;
+            float rr = 5f * scale;
+            using (Pen xp = new Pen(closeHover ? UiTheme.Text : UiTheme.SubText, 1.6f * scale))
+            {
+                g.DrawLine(xp, mx - rr, my - rr, mx + rr, my + rr);
+                g.DrawLine(xp, mx - rr, my + rr, mx + rr, my - rr);
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0084)   // WM_NCHITTEST
+            {
+                base.WndProc(ref m);
+                if (m.Result.ToInt32() == 1)   // HTCLIENT
+                {
+                    Point p = PointToClient(Cursor.Position);
+                    if (p.Y <= Px(66) && !closeRect.Contains(p))
+                    {
+                        m.Result = (IntPtr)2;   // HTCAPTION -> drag the window
+                    }
+                }
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            bool h = closeRect.Contains(e.Location);
+            if (h != closeHover)
+            {
+                closeHover = h;
+                Invalidate(closeRect);
+            }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            if (closeHover)
+            {
+                closeHover = false;
+                Invalidate(closeRect);
+            }
+            base.OnMouseLeave(e);
+        }
+
+        void BeginDrag()
+        {
+            Native.ReleaseCapture();
+            Native.SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero);   // WM_NCLBUTTONDOWN / HTCAPTION
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && closeRect.Contains(e.Location))
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+                return;
+            }
+            if (e.Button == MouseButtons.Left && e.Y <= Px(66))
+            {
+                BeginDrag();
+                return;
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+                return;
+            }
+            if (e.KeyCode == Keys.Enter)
+            {
+                Apply();
+                DialogResult = DialogResult.OK;
+                Close();
+                return;
+            }
+            base.OnKeyDown(e);
         }
     }
 
@@ -499,8 +1229,11 @@ namespace DesktopIconFade
         bool fadeMode = true;          // default: fade
         double fadeSeconds = 1.0;      // how long one fade takes
         double hideDelay = 1.0;        // how long the cursor must stay off the desktop
+        double showDelay = 0.7;        // how long the cursor must stay on the desktop
         bool pendingHide = false;
         DateTime hideAt = DateTime.MinValue;
+        bool pendingShow = false;
+        DateTime showAt = DateTime.MinValue;
         bool iconsShown = true;
         bool animating = false;
         int cover = COVER_MIN;         // current overlay opacity 0..255
@@ -509,8 +1242,11 @@ namespace DesktopIconFade
         List<Overlay> overlays = new List<Overlay>();
         Image wpImg = null;
         bool overlayUsable = false;
-        bool overlayChecked = false;
         bool overlayShown = false;
+        string wpSig = "";
+        DateTime overlayRetryAt = DateTime.MinValue;
+        DateTime nextSigCheck = DateTime.MinValue;
+        EventWaitHandle resetEvent = null;
 
         DateTime forceShowUntil = DateTime.MinValue;
         DateTime forceHideUntil = DateTime.MinValue;
@@ -526,6 +1262,12 @@ namespace DesktopIconFade
             timer.Tick += OnTick;
             timer.Start();
 
+            try
+            {
+                resetEvent = new EventWaitHandle(false, EventResetMode.ManualReset, "DesktopIconFade_Reset");
+            }
+            catch { resetEvent = null; }
+
             Application.ApplicationExit += delegate { Shutdown(); };
             AppDomain.CurrentDomain.ProcessExit += delegate { Shutdown(); };
         }
@@ -537,19 +1279,36 @@ namespace DesktopIconFade
             trayBitmap = new Bitmap(16, 16);
             using (Graphics g = Graphics.FromImage(trayBitmap))
             {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.Clear(Color.Transparent);
-                using (SolidBrush b = new SolidBrush(Color.FromArgb(96, 165, 235)))
-                    g.FillRectangle(b, 1, 3, 14, 9);
-                using (Pen p = new Pen(Color.FromArgb(232, 238, 248), 1f))
+                using (GraphicsPath p = UiDraw.RoundRect(new RectangleF(0.5f, 0.5f, 15f, 15f), 4f))
+                using (LinearGradientBrush b = new LinearGradientBrush(
+                    new RectangleF(0f, 0f, 16f, 16f),
+                    Color.FromArgb(96, 165, 250), Color.FromArgb(37, 99, 235), 90f))
                 {
-                    g.DrawRectangle(p, 1, 3, 14, 9);
-                    g.DrawLine(p, 5, 13, 11, 13);
-                    g.DrawLine(p, 8, 12, 8, 13);
+                    g.FillPath(b, p);
+                }
+                using (Pen w = new Pen(Color.White, 1.4f))
+                {
+                    g.DrawRectangle(w, 3.2f, 4.6f, 9.6f, 6.2f);
+                    g.DrawLine(w, 8f, 10.8f, 8f, 12.4f);
+                    g.DrawLine(w, 5.6f, 12.6f, 10.4f, 12.6f);
                 }
             }
 
             tray = new NotifyIcon();
-            tray.Icon = Icon.FromHandle(trayBitmap.GetHicon());
+            IntPtr hTmp = trayBitmap.GetHicon();
+            try
+            {
+                using (Icon tmp = Icon.FromHandle(hTmp))
+                {
+                    tray.Icon = (Icon)tmp.Clone();
+                }
+            }
+            finally
+            {
+                Native.DestroyIcon(hTmp);   // Icon.FromHandle does not own the handle
+            }
             tray.Text = "\u684C\u9762\u56FE\u6807\u6E10\u9690";
             tray.ContextMenu = menu;
             tray.Visible = true;
@@ -575,7 +1334,7 @@ namespace DesktopIconFade
             menu.MenuItems.Add(new MenuItem("-"));
 
             MenuItem miReset = new MenuItem("\u6062\u590D\u9ED8\u8BA4\u663E\u793A");
-            miReset.Click += delegate { RestoreAll(); };
+            miReset.Click += delegate { RestoreAll(); forceShowUntil = DateTime.Now.AddSeconds(10); };
             menu.MenuItems.Add(miReset);
 
             menu.MenuItems.Add(new MenuItem("-"));
@@ -587,7 +1346,7 @@ namespace DesktopIconFade
 
         void OpenSettings()
         {
-            using (SettingsForm f = new SettingsForm(enabled, fadeMode, fadeSeconds, hideDelay, IsStartupEnabled()))
+            using (SettingsForm f = new SettingsForm(enabled, fadeMode, fadeSeconds, hideDelay, showDelay, IsStartupEnabled()))
             {
                 if (f.ShowDialog() == DialogResult.OK)
                 {
@@ -596,6 +1355,7 @@ namespace DesktopIconFade
                     fadeMode = f.Fade;
                     fadeSeconds = f.Seconds;
                     hideDelay = f.Delay;
+                    showDelay = f.ShowDelay;
                     if (f.Startup != IsStartupEnabled()) SetStartup(f.Startup);
                     SaveConfig();
                 }
@@ -606,10 +1366,37 @@ namespace DesktopIconFade
 
         bool EnsureOverlay()
         {
-            if (overlayUsable) return true;
-            if (overlayChecked) return false;
-            overlayChecked = true;
+            if (overlayUsable)
+            {
+                // rebuild when the wallpaper changed (signature check ~1/s)
+                DateTime now = DateTime.Now;
+                if (now < nextSigCheck) return true;
+                nextSigCheck = now.AddSeconds(1);
 
+                if (Wallpaper.Signature() == wpSig) return true;
+
+                int keepCover = cover;
+                bool wasShown = overlayShown;
+                DisposeOverlays();
+                if (!CreateOverlay())
+                {
+                    cover = COVER_MIN;
+                    return false;
+                }
+                if (wasShown) SetCover(keepCover);   // stay covered with the new image
+                return true;
+            }
+
+            // retry every two seconds: the user may switch the background to
+            // a plain picture while the program is running
+            DateTime n2 = DateTime.Now;
+            if (n2 < overlayRetryAt) return false;
+            overlayRetryAt = n2.AddSeconds(2);
+            return CreateOverlay();
+        }
+
+        bool CreateOverlay()
+        {
             Color back;
             int style;
             bool tile;
@@ -636,6 +1423,7 @@ namespace DesktopIconFade
                     Native.ShowWindow(h, Native.SW_HIDE);
                     overlays.Add(o);
                 }
+                wpSig = Wallpaper.Signature();
                 overlayUsable = true;
                 return true;
             }
@@ -706,6 +1494,8 @@ namespace DesktopIconFade
             Desktop.ClearIgnore();
             if (wpImg != null) { wpImg.Dispose(); wpImg = null; }
             overlayUsable = false;
+            overlayShown = false;
+            wpSig = "";
         }
 
         // ---------------- main loop ----------------
@@ -725,7 +1515,7 @@ namespace DesktopIconFade
                 try
                 {
                     tray.ShowBalloonTip(5000, "\u684C\u9762\u56FE\u6807\u6E10\u9690",
-                        "\u58C1\u7EB8\u4E0D\u53EF\u7528\uFF0C\u5DF2\u9000\u56DE\u77AC\u95F4\u9690\u85CF",
+                        "\u51FA\u73B0\u9519\u8BEF\uFF0C\u5DF2\u9000\u56DE\u77AC\u95F4\u9690\u85CF",
                         ToolTipIcon.Warning);
                 }
                 catch { }
@@ -734,8 +1524,20 @@ namespace DesktopIconFade
 
         void Tick()
         {
+            // --reset from another process: restore and quit
+            if (resetEvent != null && resetEvent.WaitOne(0))
+            {
+                resetEvent.Reset();
+                RestoreAll();
+                ExitThread();
+                return;
+            }
+
             if (hIcon == IntPtr.Zero || !Native.IsWindow(hIcon))
             {
+                // Explorer restarted: the icon view handle is gone. Never leave
+                // the cover sitting on screen at full opacity.
+                if (overlayShown) HideOverlays();
                 animating = false;
                 iconsShown = true;
                 cover = COVER_MIN;
@@ -749,24 +1551,36 @@ namespace DesktopIconFade
 
             bool wantShow;
             DateTime now = DateTime.Now;
-            bool forced = (now < forceShowUntil) || (now < forceHideUntil);
-            if (now < forceShowUntil) wantShow = true;
-            else if (now < forceHideUntil) wantShow = false;
+            bool forcedShow = now < forceShowUntil;
+            bool forcedHide = now < forceHideUntil;
+            if (forcedShow) wantShow = true;
+            else if (forcedHide) wantShow = false;
             else if (!enabled) wantShow = true;
             else wantShow = Desktop.CursorOnDesktop();
 
-            // hide only after the cursor has stayed off the desktop for hideDelay;
-            // showing is always immediate
+            // The cursor must DWELL on the desktop for showDelay before icons
+            // appear, and stay off the desktop for hideDelay before they go.
+            // Menu "show / hide now" and disabling auto-hide bypass the wait.
             if (wantShow)
             {
                 pendingHide = false;
+                if (!pendingShow)
+                {
+                    pendingShow = true;
+                    showAt = (forcedShow || !enabled) ? now : now.AddSeconds(showDelay);
+                }
             }
-            else if (!pendingHide)
+            else
             {
-                pendingHide = true;
-                hideAt = now.AddSeconds(hideDelay);
+                pendingShow = false;
+                if (!pendingHide)
+                {
+                    pendingHide = true;
+                    hideAt = forcedHide ? now : now.AddSeconds(hideDelay);
+                }
             }
-            bool allowHide = !wantShow && (forced || now >= hideAt);
+            bool allowShow = wantShow && now >= showAt;
+            bool allowHide = !wantShow && now >= hideAt;
 
             bool useFade = fadeMode && EnsureOverlay();
 
@@ -774,11 +1588,13 @@ namespace DesktopIconFade
             {
                 // instant mode: plain show/hide, overlay parked
                 if (animating) { animating = false; cover = COVER_MIN; }
-                HideOverlays();
+                if (overlayShown) HideOverlays();
                 if (wantShow && !iconsShown)
                 {
+                    if (!allowShow) return;   // still dwelling on the desktop
                     Desktop.ShowNative(hIcon);
                     iconsShown = true;
+                    pendingShow = false;
                 }
                 else if (!wantShow && iconsShown && allowHide)
                 {
@@ -798,9 +1614,11 @@ namespace DesktopIconFade
             if (overlayShown) PinOverlays();   // keep the cover under every app window
 
             if (wantShow == iconsShown) return;
+            if (wantShow && !allowShow) return;    // still dwelling on the desktop
             if (!wantShow && !allowHide) return;   // still waiting out the delay
 
             pendingHide = false;
+            pendingShow = false;
             if (wantShow)
             {
                 // icons first, still under the opaque cover, then fade the cover away
@@ -851,6 +1669,8 @@ namespace DesktopIconFade
         {
             animating = false;
             cover = COVER_MIN;
+            pendingHide = false;
+            pendingShow = false;
             HideOverlays();
             Desktop.ShowNative(hIcon);
             iconsShown = true;
@@ -867,7 +1687,14 @@ namespace DesktopIconFade
                     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                     "DesktopIconFade");
                 Directory.CreateDirectory(dir);
-                File.AppendAllText(Path.Combine(dir, "error.log"),
+                string p = Path.Combine(dir, "error.log");
+                try
+                {
+                    FileInfo fi = new FileInfo(p);
+                    if (fi.Exists && fi.Length > 262144) fi.Delete();   // keep it capped
+                }
+                catch { }
+                File.AppendAllText(p,
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + ex.ToString() +
                     Environment.NewLine);
             }
@@ -916,6 +1743,13 @@ namespace DesktopIconFade
                                             System.Globalization.CultureInfo.InvariantCulture, out d)
                             && d >= 0.0 && d <= 10.0) hideDelay = d;
                     }
+                    else if (k == "showdelay")
+                    {
+                        double d;
+                        if (double.TryParse(v, System.Globalization.NumberStyles.Float,
+                                            System.Globalization.CultureInfo.InvariantCulture, out d)
+                            && d >= 0.0 && d <= 10.0) showDelay = d;
+                    }
                     else if (k == "step")
                     {
                         // legacy key: convert the old per-tick step into a duration
@@ -943,7 +1777,8 @@ namespace DesktopIconFade
                     "enabled=" + (enabled ? "1" : "0"),
                     "mode=" + (fadeMode ? "fade" : "instant"),
                     "fade=" + fadeSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    "delay=" + hideDelay.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    "delay=" + hideDelay.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    "showdelay=" + showDelay.ToString(System.Globalization.CultureInfo.InvariantCulture)
                 });
             }
             catch { }
@@ -984,12 +1819,13 @@ namespace DesktopIconFade
         {
             try
             {
-                if (timer != null) timer.Stop();
+                if (timer != null) { timer.Stop(); timer.Dispose(); timer = null; }
                 animating = false;
                 RestoreAll();
                 DisposeOverlays();
                 if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
                 if (trayBitmap != null) { trayBitmap.Dispose(); trayBitmap = null; }
+                if (resetEvent != null) { try { resetEvent.Close(); } catch { } resetEvent = null; }
             }
             catch { }
         }
@@ -1010,9 +1846,22 @@ namespace DesktopIconFade
         {
             if (args.Length > 0 && args[0].ToLowerInvariant() == "--reset")
             {
+                // ask a running instance to restore the desktop and quit,
+                // otherwise it would hide the icons again on the next tick
+                try
+                {
+                    using (EventWaitHandle ev = EventWaitHandle.OpenExisting("DesktopIconFade_Reset"))
+                    {
+                        ev.Set();
+                    }
+                    Thread.Sleep(700);   // let it unwind and close its overlays
+                }
+                catch { }
                 Desktop.ShowNative(Desktop.Find());
                 return;
             }
+
+            try { Native.SetProcessDPIAware(); } catch { }   // overlay bounds in physical pixels
 
             bool created;
             mutex = new Mutex(true, "DesktopIconFade_SingleInstance", out created);

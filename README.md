@@ -1,78 +1,78 @@
 # DesktopIconFade
 
-Windows 桌面图标自动隐藏小工具。
+[![build](https://github.com/aorucshiea/DesktopIconFade/actions/workflows/build.yml/badge.svg)](https://github.com/aorucshiea/DesktopIconFade/actions/workflows/build.yml)
+[![release](https://img.shields.io/github/v/release/aorucshiea/DesktopIconFade?color=3b82f6)](https://github.com/aorucshiea/DesktopIconFade/releases)
+[![license](https://img.shields.io/github/license/aorucshiea/DesktopIconFade?color=3b82f6)](LICENSE)
+[![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4)](https://github.com/aorucshiea/DesktopIconFade/releases)
 
-鼠标在桌面上时图标正常显示；鼠标移到任何窗口上时，图标**淡出**消失，桌面只剩壁纸。
-鼠标回到桌面（或任务栏）时，图标**淡入**恢复。
+**Fade your desktop icons away the moment the mouse leaves the desktop — and bring them back the instant it returns.**
 
-单文件原生 exe，无运行时、无脚本引擎，内存占用约 30 MB。
+A tiny single-file native Windows utility: no installer, no runtime, no background service, no telemetry.
 
-## 特性
+[简体中文](README.zh-CN.md)
 
-| 特性 | 说明 |
-|---|---|
-| 淡入淡出 | 逐帧改变透明度，不是瞬间显隐 |
-| 开始延迟 | 鼠标离开桌面后等 N 秒才开始淡出，默认 1 秒，可设 0（立刻开始） |
-| 淡入淡出时长 | 过程本身的时间，默认 1 秒，0.1–10 秒可调 |
-| 瞬间模式 | 不用淡入淡出，直接显隐 |
-| 任务栏不算窗口 | 鼠标在任务栏、通知区、时钟上时图标保持显示 |
-| 开机自启 | 托盘菜单里勾选即可 |
-| 崩溃自愈 | 任何异常都会被接住：写日志、恢复桌面、退回瞬间模式，不会弹崩溃框 |
+---
 
-## 工作原理
+## What it does
 
-程序**不修改桌面图标层**。它在桌面之上、所有其他窗口之下放一个点击穿透的窗口，
-把当前壁纸画上去，然后逐帧调节这个窗口的透明度：
+Move the mouse off the desktop onto any window — the icons gently fade out, leaving only the wallpaper.
+Move the mouse back onto the desktop or the taskbar — they fade back in.
 
-```
-透明度 0    → 图标完全可见
-透明度 255  → 图标被盖住，桌面看起来就是纯壁纸
-```
+- **Fade** is the default; **instant show/hide** is one switch away in Settings
+- **Hide delay** (default 1 s): how long the cursor must stay off the desktop before the fade starts
+- **Show delay** (default 0.7 s): how long the cursor must dwell on the desktop before icons appear
+- **Fade duration** (default 1 s, 0.1–10 s)
+- **Taskbar counts as desktop** — main and secondary taskbars, tray, clock, show-desktop button
+- **Wallpaper-aware** — if the wallpaper changes (e.g. Bing daily image) the cover is rebuilt automatically
+- **Per-monitor DPI aware** — pixel-accurate cover on every display
+- **Self-healing** — any failure restores the desktop and falls back to instant mode; never shows a crash dialog
+- **Tiny** — one exe (~25 KB), ~30 MB RAM while running
 
-图标层（`SysListView32`）全程保持原生渲染，所以不会出现黑屏、花屏之类的问题。
+## Install
 
-> 为什么不用"给图标层加分层窗口"的做法？
-> 早期版本试过两条路，都失败了：只加 alpha 会让图标层把壁纸整片盖成黑色；
-> 加颜色键想把背景挖空，颜色键对桌面图标层这个子窗口不生效，结果满屏品红。
-> 覆盖层方案不碰图标层，因此没有这些问题。
+1. Grab `DesktopIconFade.exe` from [Releases](../../releases/latest)
+2. Run it — it sits in the notification area
+3. Right-click the tray icon → Settings (or double-click the tray icon)
 
-## 编译
+No installer, no admin rights, no VC++ redistributable, no runtime download — it uses the .NET Framework 4.x that ships with Windows.
 
-需要 Windows 自带的 .NET Framework 4.x 编译器，**不需要装 SDK、不需要联网**。
+## Settings
 
-```
-双击 build.cmd
-```
-
-产物是 `DesktopIconFade.exe`（约 20 KB）。
-
-## 使用
-
-1. 运行 `DesktopIconFade.exe`，右下角托盘出现图标
-2. 右键托盘图标：
-
-| 菜单项 | 作用 |
-|---|---|
-| 设置 | 打开设置窗口 |
-| 立即显示图标 | 强制显示 10 秒 |
-| 立即隐藏图标 | 强制隐藏 10 秒（不受延迟约束） |
-| 恢复默认显示 | 立刻关掉遮盖层并显示图标（出问题时的急救项） |
-| 退出 | 退出并还原桌面 |
-
-### 设置项
-
-| 项 | 默认 | 范围 |
+| Setting | Default | Range |
 |---|---|---|
-| 启用自动隐藏 | 开 | — |
-| 隐藏方式 | 淡入淡出 | 淡入淡出 / 瞬间隐藏 |
-| 淡入淡出时间 | 1.0 秒 | 0.1–10 秒 |
-| 离开后延迟 | 1.0 秒 | 0–10 秒 |
-| 开机自动启动 | 关 | — |
+| Enable auto-hide | on | — |
+| Hide mode | **Fade** | Fade / Instant |
+| Fade duration | 1.0 s | 0.1–10 s |
+| Hide delay | 1.0 s | 0–10 s |
+| Show delay | 0.7 s | 0–10 s |
+| Start with Windows | off | — |
 
-**显示永远立刻开始**：鼠标一碰到桌面或任务栏就开始淡入，不受"离开后延迟"影响。
-延迟只作用于隐藏。
+Tray menu: Settings · Show icons now · Hide icons now · Restore default (emergency) · Exit.
 
-## 配置文件
+## How it works
+
+The program **never touches the desktop icon view** (`SysListView32`). Instead it puts a
+click-through window that paints the current wallpaper directly **above the desktop and
+below every other window**, then animates that window's opacity:
+
+```
+opacity 0    -> icons fully visible
+opacity 255  -> icons covered, desktop looks like bare wallpaper
+```
+
+The icon view keeps its native rendering the entire time — no black screen, no tinted
+desktop, no broken transparency.
+
+> Earlier prototypes tried to make the icon view itself layered. That was a dead end:
+> a layered child window does not composite what its parent painted, so the wallpaper turned
+> black; a colour key on that child window's background was ignored, leaving a solid magenta
+> screen. The cover-window approach avoids all of that.
+
+The wallpaper path, style, tile flag and file timestamp form a signature checked once a
+second; when it changes the old cover is discarded and rebuilt, so the fade never reveals a
+stale wallpaper.
+
+## Config
 
 `%APPDATA%\DesktopIconFade\config.ini`
 
@@ -81,32 +81,57 @@ enabled=1
 mode=fade
 fade=1
 delay=1
+showdelay=0.7
 ```
 
-异常日志：`%APPDATA%\DesktopIconFade\error.log`
+Error log (capped at 256 KB): `%APPDATA%\DesktopIconFade\error.log`
 
-## 紧急恢复
+## Troubleshooting
 
-图标显示异常时，按顺序尝试：
+If icons ever look wrong:
 
-1. 托盘右键 → **恢复默认显示**
-2. `DesktopIconFade.exe --reset`
-3. 重启资源管理器：`taskkill /f /im explorer.exe` 然后 `start explorer`
+1. Tray → Restore default (恢复默认显示)
+2. Run `DesktopIconFade.exe --reset` — it also stops a running instance first
+3. Restart Explorer: `taskkill /f /im explorer.exe` then `start explorer`
 
-## 已知限制
+## Known limitations
 
-- 淡入淡出要求桌面背景是**普通图片或纯色**。幻灯片、Windows 聚焦、动态壁纸软件
-  （如 Lively）无法复现画面，程序会自动退回瞬间模式并弹气泡提示。
-- 遮盖层按注册表里的壁纸路径和 `WallpaperStyle` 自行绘制，理论上与真实壁纸一致；
-  若存在细微偏差，只会在淡入淡出的过程中短暂可见。
+- Fading requires the background to be a **plain picture or solid colour**. Slideshows,
+  Windows Spotlight and dynamic wallpaper apps (e.g. Lively) cannot be reproduced, so the
+  program falls back to instant mode; switch the background back to "Picture" and fading
+  resumes within ~2 s without restarting.
+- The cover is painted from the registry wallpaper path + `WallpaperStyle`; any sub-pixel
+  difference is only visible during the brief fade.
+- Windows 10 / 11 only (developed on Windows 11 24H2, build 26100).
 
-## 参考
+## Build from source
 
-- 行为参考：[AutoHideDesktopIcons](https://www.softwareok.com/?seite=Microsoft/AutoHideDesktopIcons)（SoftwareOK，闭源，未使用其代码）
-- 淡入淡出思路参考：[HideMyIcon](https://github.com/bceenaeiklmr/HideMyIcon)（MIT）
+No SDK needed — only the C# compiler bundled with .NET Framework 4.x:
 
-本项目为独立实现，未包含上述项目的任何代码。
+```
+build.cmd
+```
 
-## 许可
+or manually:
 
-MIT，见 [LICENSE](LICENSE)。
+```
+%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ ^
+  /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
+  /out:DesktopIconFade.exe DesktopIconFade.cs
+```
+
+## Contributing
+
+Issues and PRs are welcome. The UI strings are Chinese at the moment — an English
+localization (and other languages) is a great first PR.
+
+## Credits
+
+- Behaviour inspired by [AutoHideDesktopIcons](https://www.softwareok.com/?seite=Microsoft/AutoHideDesktopIcons) (SoftwareOK, closed source — no code used)
+- Fade idea inspired by [HideMyIcon](https://github.com/bceenaeiklmr/HideMyIcon) (MIT)
+
+Independent implementation; no code from those projects is included.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
