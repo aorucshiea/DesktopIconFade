@@ -1,10 +1,27 @@
 // ============================================================
-//  DesktopIconFade  v3.3
+//  DesktopIconFade  v3.5
 //
 //  Trigger : mouse ON the desktop  -> icons fade in (after "showDelay")
 //            mouse ON any window   -> icons fade out (after "hideDelay")
 //            mouse ON the taskbar  -> NEUTRAL: neither shows nor hides
 //  Modes   : fade (default) / instant  - switchable in Settings
+//
+//  Changelog 3.5
+//   - context menus (class #32768), Win11 XAML popups / flyouts, tooltips,
+//     shell flyouts (Start, search, quick settings, input panel) and tool
+//     windows are explicitly ignored by the "desktop has no windows" test
+//
+//  Changelog 3.4
+//   - added "double-click lock": when no application window is open,
+//     double-clicking blank desktop space hides the icons; double-clicking
+//     again brings them back. The chosen state is a FORCED state: it sticks
+//     through cursor movement / auto show-hide delays until the next
+//     double-click (or tray show/hide/reset, or exit)
+//   - blank-space test uses the desktop list view's MSAA hit test, so a
+//     double-click on an icon never toggles the lock
+//   - the lock only engages when the desktop has no visible application
+//     windows (minimised / tool / cloaked windows and shell windows such as
+//     Progman, WorkerW and the taskbar do not count)
 //
 //  Changelog 3.3
 //   - taskbar is now a neutral zone: dwelling on the taskbar no longer
@@ -53,6 +70,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -65,8 +83,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("DesktopIconFade")]
 [assembly: System.Reflection.AssemblyProduct("DesktopIconFade")]
 [assembly: System.Reflection.AssemblyDescription("Fade desktop icons out when the cursor leaves the desktop")]
-[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.2.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.1.0")]
 
 namespace DesktopIconFade
 {
@@ -98,6 +116,9 @@ namespace DesktopIconFade
 
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
@@ -145,6 +166,58 @@ namespace DesktopIconFade
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
+
+        // ---- double-click lock support ----
+        public const int WH_MOUSE_LL = 14;
+        public const int WM_LBUTTONDOWN = 0x0201;
+        public const int GWL_EXSTYLE = -20;
+        public const int DWMWA_CLOAKED = 14;
+        public const int SM_CXDOUBLECLK = 36;
+        public const int SM_CYDOUBLECLK = 37;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSLLHOOKSTRUCT
+        {
+            public POINT pt;
+            public uint mouseData;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn,
+                                                     IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetDoubleClickTime();
+
+        [DllImport("user32.dll")]
+        public static extern int GetSystemMetrics(int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute,
+                                                       out int pvAttribute, int cbAttribute);
+
+        [DllImport("oleacc.dll")]
+        public static extern int AccessibleObjectFromPoint(POINT pt, out IntPtr ppacc, IntPtr pvarChild);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     }
 
     static class Desktop
@@ -197,12 +270,18 @@ namespace DesktopIconFade
 
         const uint GA_ROOT = 2;
 
+        static string ClassName(IntPtr h)
+        {
+            if (h == IntPtr.Zero) return "";
+            StringBuilder sb = new StringBuilder(128);
+            if (Native.GetClassName(h, sb, 128) == 0) return "";
+            return sb.ToString();
+        }
+
         static bool ClassIs(IntPtr h, string name)
         {
             if (h == IntPtr.Zero) return false;
-            StringBuilder sb = new StringBuilder(64);
-            if (Native.GetClassName(h, sb, 64) == 0) return false;
-            return sb.ToString() == name;
+            return ClassName(h) == name;
         }
 
         // Taskbar area (main + secondary monitors). On Windows 11 some
@@ -233,21 +312,130 @@ namespace DesktopIconFade
             return p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom;
         }
 
-        public static bool CursorOnDesktop()
+        // Is this screen point on the desktop background (Progman / WorkerW)?
+        // Our own cover windows never count as "a window".
+        public static bool PointOnDesktop(Native.POINT p)
         {
-            Native.POINT p;
-            if (!Native.GetCursorPos(out p)) return true;
             IntPtr h = Native.WindowFromPoint(p);
             if (h == IntPtr.Zero) return true;
 
             IntPtr root = Native.GetAncestor(h, GA_ROOT);
             if (root == IntPtr.Zero) root = h;
 
-            // our own cover windows never count as "a window"
             if (ignore.Contains(h) || ignore.Contains(root)) return true;
 
             return ClassIs(root, "Progman")
                 || ClassIs(root, "WorkerW");
+        }
+
+        public static bool CursorOnDesktop()
+        {
+            Native.POINT p;
+            if (!Native.GetCursorPos(out p)) return true;
+            return PointOnDesktop(p);
+        }
+
+        // True when at least one real application window is visible on the
+        // desktop. Desktop shell windows (Progman / WorkerW / taskbar), our own
+        // cover windows, tool windows, minimised windows, cloaked UWP windows
+        // (other virtual desktops), context menus / popups and shell flyouts
+        // (Start, search, quick settings, input panel ...) do not count.
+        public static bool HasOtherWindows()
+        {
+            bool found = false;
+            Native.EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                if (IsRealWindow(h)) { found = true; return false; }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        // Context menus / popups / shell flyouts are not "windows" in the
+        // "the desktop has no windows" sense. Right-click menus (class
+        // #32768, Win11 XAML context menus and flyouts) are owned by the
+        // shell and usually carry WS_EX_TOOLWINDOW as well.
+        static bool IsShellUiWindow(IntPtr h)
+        {
+            string cls = ClassName(h);
+            if (cls == "Progman" || cls == "WorkerW"
+                || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd"
+                || cls == "NotifyIconOverflowWindow"
+                || cls == "ApplicationManager_DesktopShellWindow"
+                || cls == "#32768" || cls == "SysShadow" || cls == "tooltips_class32"
+                || cls == "XamlExplorerHostIslandWindow"
+                || cls == "IME" || cls == "MSCTFIME UI"
+                || cls == "Windows.UI.Core.CoreWindow")
+                return true;
+
+            // Shell flyouts hosted by these processes: Start, search, quick
+            // settings, notification centre, emoji / input panel ...
+            try
+            {
+                uint pid;
+                Native.GetWindowThreadProcessId(h, out pid);
+                if (pid == 0) return false;
+                string name = Process.GetProcessById((int)pid).ProcessName;
+                return name.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("SearchHost", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("ShellHost", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        static bool IsRealWindow(IntPtr h)
+        {
+            if (!Native.IsWindowVisible(h)) return false;
+            if (Native.IsIconic(h)) return false;
+            if (ignore.Contains(h)) return false;
+            if (IsShellUiWindow(h)) return false;
+            if ((Native.GetWindowLong(h, Native.GWL_EXSTYLE) & Native.WS_EX_TOOLWINDOW) != 0)
+                return false;
+
+            int cloaked = 0;
+            try
+            {
+                if (Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out cloaked, 4) == 0
+                    && cloaked != 0)
+                    return false;
+            }
+            catch { }
+
+            Native.RECT r;
+            if (!Native.GetWindowRect(h, out r)) return false;
+            if ((r.Right - r.Left) < 4 || (r.Bottom - r.Top) < 4) return false;
+
+            return true;
+        }
+
+        // MSAA hit test on the desktop list view: every icon cell reports a
+        // child id != CHILDID_SELF. True means the point is on an icon (or the
+        // result could not be verified), false means blank desktop space.
+        public static bool PointHitsIcon(Native.POINT p)
+        {
+            IntPtr pv = IntPtr.Zero;
+            try
+            {
+                pv = Marshal.AllocHGlobal(32);   // VARIANT is 16 bytes (x86) / 24 bytes (x64)
+                for (int i = 0; i < 32; i++) Marshal.WriteByte(pv, i, 0);
+
+                IntPtr pacc;
+                int hr = Native.AccessibleObjectFromPoint(p, out pacc, pv);
+                if (pacc != IntPtr.Zero) Marshal.Release(pacc);
+                if (hr != 0) return true;        // cannot verify: never toggle
+
+                short vt = Marshal.ReadInt16(pv);
+                if (vt == 3) return Marshal.ReadInt32(pv, 8) != 0;   // VT_I4
+                if (vt == 2) return Marshal.ReadInt16(pv, 8) != 0;   // VT_I2
+                return vt == 9 || vt == 13;                          // VT_DISPATCH / VT_UNKNOWN
+            }
+            catch { return true; }
+            finally
+            {
+                if (pv != IntPtr.Zero) Marshal.FreeHGlobal(pv);
+            }
         }
 
         // The cursor is on the taskbar area (main or secondary monitor).
@@ -1260,11 +1448,22 @@ namespace DesktopIconFade
         DateTime forceShowUntil = DateTime.MinValue;
         DateTime forceHideUntil = DateTime.MinValue;
 
+        // double-click lock: 0 = auto, 1 = forced hidden, 2 = forced shown
+        int manualLock = 0;
+        Native.LowLevelMouseProc mouseProc;
+        IntPtr mouseHook = IntPtr.Zero;
+        bool clickPending = false;
+        Native.POINT clickPt;
+        DateTime clickTime = DateTime.MinValue;
+        DateTime lastBlankClick = DateTime.MinValue;
+        Native.POINT lastBlankPt;
+
         public TrayContext()
         {
             LoadConfig();
             BuildMenu();
             BuildTray();
+            InstallMouseHook();
 
             timer = new System.Windows.Forms.Timer();
             timer.Interval = TIMER_MS;
@@ -1333,11 +1532,11 @@ namespace DesktopIconFade
             menu.MenuItems.Add(miSettings);
 
             MenuItem miShow = new MenuItem("\u7ACB\u5373\u663E\u793A\u56FE\u6807");
-            miShow.Click += delegate { forceHideUntil = DateTime.MinValue; forceShowUntil = DateTime.Now.AddSeconds(10); };
+            miShow.Click += delegate { manualLock = 0; forceHideUntil = DateTime.MinValue; forceShowUntil = DateTime.Now.AddSeconds(10); };
             menu.MenuItems.Add(miShow);
 
             MenuItem miHide = new MenuItem("\u7ACB\u5373\u9690\u85CF\u56FE\u6807");
-            miHide.Click += delegate { forceShowUntil = DateTime.MinValue; forceHideUntil = DateTime.Now.AddSeconds(10); };
+            miHide.Click += delegate { manualLock = 0; forceShowUntil = DateTime.MinValue; forceHideUntil = DateTime.Now.AddSeconds(10); };
             menu.MenuItems.Add(miHide);
 
             menu.MenuItems.Add(new MenuItem("-"));
@@ -1507,6 +1706,94 @@ namespace DesktopIconFade
             wpSig = "";
         }
 
+        // ---------------- double-click lock ----------------
+
+        void InstallMouseHook()
+        {
+            try
+            {
+                mouseProc = MouseHookProc;   // keep the delegate alive
+                mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, mouseProc,
+                                                    Native.GetModuleHandle(null), 0);
+            }
+            catch (Exception ex) { mouseHook = IntPtr.Zero; LogError(ex); }
+        }
+
+        // Called for every mouse event system-wide; keep it tiny and never do
+        // heavy work here (the real handling runs later in ProcessClick).
+        IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && wParam == (IntPtr)Native.WM_LBUTTONDOWN)
+            {
+                try
+                {
+                    Native.MSLLHOOKSTRUCT s = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(
+                        lParam, typeof(Native.MSLLHOOKSTRUCT));
+                    clickPt = s.pt;
+                    clickTime = DateTime.Now;
+                    clickPending = true;
+                }
+                catch { }
+            }
+            return Native.CallNextHookEx(mouseHook, nCode, wParam, lParam);
+        }
+
+        // Handles a queued left-button click on the UI thread.
+        // A double-click on BLANK desktop space, with no application window
+        // open, toggles the forced lock: visible -> forced hidden, hidden ->
+        // forced shown. The forced state ignores the automatic cursor logic
+        // until the next double-click (or tray show/hide/reset, or exit).
+        void ProcessClick()
+        {
+            if (!clickPending) return;
+            clickPending = false;
+
+            Native.POINT p = clickPt;
+            DateTime t = clickTime;
+
+            if (!Desktop.PointOnDesktop(p)) { lastBlankClick = DateTime.MinValue; return; }
+            if (Desktop.HasOtherWindows()) { lastBlankClick = DateTime.MinValue; return; }
+
+            bool visiblyShown = animating ? (animTarget == COVER_MIN) : iconsShown;
+            if (visiblyShown && Desktop.PointHitsIcon(p)) { lastBlankClick = DateTime.MinValue; return; }
+
+            int cx = Native.GetSystemMetrics(Native.SM_CXDOUBLECLK);
+            int cy = Native.GetSystemMetrics(Native.SM_CYDOUBLECLK);
+            if (cx < 1) cx = 4;
+            if (cy < 1) cy = 4;
+
+            if (lastBlankClick != DateTime.MinValue
+                && (t - lastBlankClick).TotalMilliseconds <= Native.GetDoubleClickTime()
+                && Math.Abs(p.X - lastBlankPt.X) <= cx
+                && Math.Abs(p.Y - lastBlankPt.Y) <= cy)
+            {
+                lastBlankClick = DateTime.MinValue;
+                ToggleIconLock();
+            }
+            else
+            {
+                lastBlankClick = t;
+                lastBlankPt = p;
+            }
+        }
+
+        void ToggleIconLock()
+        {
+            bool shownNow = animating ? (animTarget == COVER_MIN) : iconsShown;
+            manualLock = shownNow ? 1 : 2;
+
+            forceShowUntil = DateTime.MinValue;
+            forceHideUntil = DateTime.MinValue;
+            pendingShow = false;
+            pendingHide = false;
+            showAt = DateTime.Now;
+            hideAt = DateTime.Now;
+
+            // mid-animation: reverse the running fade immediately
+            if (animating)
+                animTarget = (manualLock == 1) ? COVER_MAX : COVER_MIN;
+        }
+
         // ---------------- main loop ----------------
 
         void OnTick(object sender, EventArgs e)
@@ -1558,11 +1845,13 @@ namespace DesktopIconFade
                 if (hIcon == IntPtr.Zero) return;
             }
 
+            ProcessClick();
+
             bool wantShow;
             bool neutral = false;
             DateTime now = DateTime.Now;
-            bool forcedShow = now < forceShowUntil;
-            bool forcedHide = now < forceHideUntil;
+            bool forcedShow = now < forceShowUntil || manualLock == 2;
+            bool forcedHide = now < forceHideUntil || manualLock == 1;
             if (forcedShow) wantShow = true;
             else if (forcedHide) wantShow = false;
             else if (!enabled) wantShow = true;
@@ -1699,6 +1988,8 @@ namespace DesktopIconFade
             Desktop.ShowNative(hIcon);
             iconsShown = true;
             forceHideUntil = DateTime.MinValue;
+            manualLock = 0;
+            lastBlankClick = DateTime.MinValue;
         }
 
         // ---------------- error log ----------------
@@ -1844,6 +2135,12 @@ namespace DesktopIconFade
             try
             {
                 if (timer != null) { timer.Stop(); timer.Dispose(); timer = null; }
+                if (mouseHook != IntPtr.Zero)
+                {
+                    try { Native.UnhookWindowsHookEx(mouseHook); }
+                    catch { }
+                    mouseHook = IntPtr.Zero;
+                }
                 animating = false;
                 RestoreAll();
                 DisposeOverlays();

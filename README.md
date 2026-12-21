@@ -23,6 +23,7 @@ Move the mouse back onto the desktop or the taskbar — they fade back in.
 - **Show delay** (default 0.7 s): how long the cursor must dwell on the desktop before icons appear
 - **Fade duration** (default 1 s, 0.1–10 s)
 - **Taskbar is neutral** — moving the cursor onto the taskbar (search box, app icons, tray, clock; main and secondary bars) neither reveals nor hides icons; the state stays as it was
+- **Double-click lock** — with no application window open, double-clicking blank desktop space hides the icons; double-click again to bring them back. This is a forced state: it overrides the automatic show/hide logic (cursor movement, delays, auto-hide cycles) until you double-click again, trigger the tray Show/Hide/Reset actions, or exit
 - **Wallpaper-aware** — if the wallpaper changes (e.g. Bing daily image) the cover is rebuilt automatically
 - **Per-monitor DPI aware** — pixel-accurate cover on every display
 - **Self-healing** — any failure restores the desktop and falls back to instant mode; never shows a crash dialog
@@ -48,6 +49,21 @@ No installer, no admin rights, no VC++ redistributable, no runtime download — 
 | Start with Windows | off | — |
 
 Tray menu: Settings · Show icons now · Hide icons now · Restore default (emergency) · Exit.
+
+## Double-click lock
+
+When the desktop has no application window open (minimised windows, tool windows, cloaked UWP
+windows, context menus / popups, shell flyouts and shell windows such as Progman / WorkerW / the
+taskbar do not count), double-clicking **blank desktop space** toggles a forced state:
+
+- icons visible → forced hidden: they stay hidden even while the cursor rests on the desktop
+  (the automatic show logic is ignored)
+- icons hidden → forced shown: they stay visible even when the cursor leaves the desktop, across
+  later auto-hide cycles, and when coming back to the windowless desktop
+
+Only blank space counts — a double-click on a desktop icon cell never toggles the lock. The lock is
+kept in memory only (not written to `config.ini`); restarting/exiting the program, the tray
+Show icons now / Hide icons now actions, or Restore default clear it.
 
 ## How it works
 
